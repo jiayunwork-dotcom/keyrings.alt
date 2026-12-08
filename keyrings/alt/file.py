@@ -1,5 +1,9 @@
+import base64
 import configparser
+import contextlib
 import getpass
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -80,6 +84,19 @@ class EncryptedKeyring(Encrypted, Keyring):
 
     filename = 'crypted_pass.cfg'
     pw_prefix = b'pw:'
+
+    def __init__(self, revocation_tickets=False):
+        """
+        Create the keyring.
+
+        When revocation_tickets is true, the keyring additionally supports
+        issue_revocation and apply_revocation, which let one process flag
+        a stored password for removal and another process remove exactly
+        that version later. All processes sharing the same local keyring
+        file should enable the option and use the same absolute file_path.
+        """
+        super().__init__()
+        self.revocation_tickets = bool(revocation_tickets)
 
     @properties.classproperty
     def priority(cls):
@@ -217,6 +234,277 @@ class EncryptedKeyring(Encrypted, Keyring):
         plaintext = cipher.decrypt(data['password_encrypted'])
         assert plaintext.startswith(self.pw_prefix)
         return plaintext[3:]
+
+    def get_password(self, service, username):
+        if not self.revocation_tickets:
+            return super().get_password(service, username)
+        # Read under a shared lock so a concurrent apply_revocation appears
+        # atomic; decrypt afterwards, as decryption may need to unlock the
+        # keyring, which must not happen while the lock is held.
+        blob = self._read_blob_locked(service, username)
+        if blob is None:
+            return None
+        return self._decrypt_blob(service, username, blob)
+
+    def set_password(self, service, username, password):
+        if not self.revocation_tickets:
+            return super().set_password(service, username, password)
+        # Make sure the keyring key is available before taking the lock so
+        # that no unlocking happens while the lock is held.
+        self.keyring_key
+        with self._file_lock(exclusive=True):
+            return super().set_password(service, username, password)
+
+    def delete_password(self, service, username):
+        if not self.revocation_tickets:
+            return super().delete_password(service, username)
+        with self._file_lock(exclusive=True):
+            return super().delete_password(service, username)
+
+    @contextlib.contextmanager
+    def _file_lock(self, exclusive):
+        """
+        Hold an advisory lock (fcntl.flock) shared by every process that
+        uses this keyring file with revocation tickets enabled, so that a
+        version check followed by a deletion is atomic with respect to
+        ordinary reads, writes, and deletes. Only plain file operations
+        may be performed while the lock is held; in particular the
+        keyring key must already be available so that no unlocking (which
+        itself reads the keyring) takes place here.
+        """
+        import fcntl
+
+        lock_path = self.file_path + '.revocation.lock'
+        storage_root = os.path.dirname(lock_path)
+        if storage_root and not os.path.isdir(storage_root):  # pragma: no cover
+            os.makedirs(storage_root, exist_ok=True)
+        with open(lock_path, 'a+b') as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+    def _load_config(self):
+        config = configparser.RawConfigParser()
+        if os.path.exists(self.file_path):
+            config.read(self.file_path, encoding='utf-8')
+        return config
+
+    @staticmethod
+    def _config_blob(config, service, username):
+        """
+        The raw stored (encrypted) value for the key, or None if absent.
+        """
+        try:
+            value = config.get(escape_for_ini(service), escape_for_ini(username))
+        except (configparser.NoOptionError, configparser.NoSectionError):
+            return None
+        return decodebytes(value.encode())
+
+    def _read_blob(self, service, username):
+        return self._config_blob(self._load_config(), service, username)
+
+    def _read_blob_locked(self, service, username):
+        with self._file_lock(exclusive=False):
+            return self._read_blob(service, username)
+
+    def _decrypt_blob(self, service, username, blob):
+        assoc = self._generate_assoc(service, username)
+        try:
+            return self.decrypt(blob, assoc).decode('utf-8')
+        except ValueError:
+            return self.decrypt(blob).decode('utf-8')
+
+    def _write_config_durable(self, config):
+        """
+        Write the config and flush it to stable storage, so that a
+        completed revocation survives the process exiting.
+        """
+        with open(self.file_path, 'w', encoding='utf-8') as config_file:
+            config.write(config_file)
+            config_file.flush()
+            os.fsync(config_file.fileno())
+
+    @staticmethod
+    def _version_of(blob):
+        """
+        Identify the version of a stored key.
+
+        Every successful set_password stores a freshly encrypted blob
+        (new salt and IV), so the digest of the stored bytes identifies
+        exactly one version of the key, even when the same password was
+        written again.
+        """
+        return hashlib.sha256(blob).hexdigest()
+
+    _revocation_secret_option = 'revocation secret'
+
+    def _secret_blob(self, config):
+        try:
+            value = config.get(
+                escape_for_ini('keyring-setting'),
+                escape_for_ini(self._revocation_secret_option),
+            )
+        except (configparser.NoOptionError, configparser.NoSectionError):
+            return None
+        return decodebytes(value.encode())
+
+    def _get_revocation_secret(self):
+        """
+        The revocation secret of this keyring, or None if never created.
+
+        The secret is a random value stored encrypted with the keyring
+        key; neither it nor any password ever appears in the clear in the
+        file or in a ticket.
+        """
+        with self._file_lock(exclusive=False):
+            config = self._load_config()
+        blob = self._secret_blob(config)
+        return None if blob is None else self.decrypt(blob)
+
+    def _ensure_revocation_secret(self):
+        secret = self._get_revocation_secret()
+        if secret is not None:
+            return secret
+        # The keyring key is needed to encrypt the new secret; make it
+        # available before taking the exclusive lock.
+        self.keyring_key
+        with self._file_lock(exclusive=True):
+            config = self._load_config()
+            blob = self._secret_blob(config)
+            if blob is not None:
+                # Another process created the secret while we waited.
+                return self.decrypt(blob)
+            secret = self.Random.get_random_bytes(32)
+            section = escape_for_ini('keyring-setting')
+            if not config.has_section(section):
+                config.add_section(section)
+            config.set(
+                section,
+                escape_for_ini(self._revocation_secret_option),
+                '\n' + encodebytes(self.encrypt(secret)).decode(),
+            )
+            self._write_config_durable(config)
+            return secret
+
+    @staticmethod
+    def _ticket_key(secret):
+        return hmac.new(
+            secret, b'keyrings.alt.file revocation ticket', hashlib.sha256
+        ).digest()
+
+    def _make_ticket(self, service, username, version):
+        secret = self._ensure_revocation_secret()
+        payload = json.dumps(
+            dict(v=1, service=service, username=username, version=version),
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        body = base64.urlsafe_b64encode(payload).decode('ascii')
+        signature = hmac.new(
+            self._ticket_key(secret), body.encode('ascii'), hashlib.sha256
+        ).digest()
+        return body + '.' + base64.urlsafe_b64encode(signature).decode('ascii')
+
+    def _parse_ticket(self, ticket):
+        try:
+            body, sep, sig_text = ticket.partition('.')
+            if not sep or not body or '.' in sig_text:
+                raise ValueError
+            signature = base64.urlsafe_b64decode(sig_text.encode('ascii'))
+            body_bytes = body.encode('ascii')
+        except ValueError:
+            raise ValueError('malformed revocation ticket') from None
+        secret = self._get_revocation_secret()
+        if secret is None:
+            raise ValueError('revocation ticket was not issued by this keyring')
+        expected = hmac.new(
+            self._ticket_key(secret), body_bytes, hashlib.sha256
+        ).digest()
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError(
+                'revocation ticket was not issued by this keyring or was altered'
+            )
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(body_bytes))
+        except ValueError:
+            raise ValueError('malformed revocation ticket payload') from None
+        if not isinstance(payload, dict) or payload.get('v') != 1:
+            raise ValueError('malformed revocation ticket payload')
+        service = payload.get('service')
+        username = payload.get('username')
+        version = payload.get('version')
+        if not all(isinstance(field, str) for field in (service, username, version)):
+            raise ValueError('malformed revocation ticket payload')
+        return service, username, version
+
+    def issue_revocation(self, service, username, check):
+        """
+        Verify the password stored for service and username and issue a
+        revocation ticket for it.
+
+        check is called once with the currently stored password and must
+        return a boolean. If it returns True, a ticket (a non-empty
+        string) is returned; another process may later pass it to
+        apply_revocation to delete exactly the version of the key that
+        check saw, even if the key has changed since. If the key does not
+        exist or check returns False, no ticket is issued and None is
+        returned. Issuing a ticket does not modify the keyring, and check
+        is called without holding any lock, so other processes can keep
+        reading, writing, and deleting the key while check runs.
+        """
+        if not self.revocation_tickets:
+            raise ValueError(
+                'revocation tickets are disabled; pass revocation_tickets=True '
+                'to the keyring constructor to enable them'
+            )
+        if not callable(check):
+            raise TypeError('check must be callable')
+        blob = self._read_blob_locked(service, username)
+        if blob is None:
+            return None
+        password = self._decrypt_blob(service, username, blob)
+        version = self._version_of(blob)
+        verdict = check(password)
+        if not isinstance(verdict, bool):
+            raise TypeError('check must return a boolean')
+        if not verdict:
+            return None
+        return self._make_ticket(service, username, version)
+
+    def apply_revocation(self, ticket):
+        """
+        Delete the key a revocation ticket refers to, provided the key is
+        still exactly the version the ticket was issued for.
+
+        Return True if the key was deleted and False if the key is gone,
+        was overwritten (every successful set_password counts as a new
+        version, even of the same password), or the ticket was already
+        used. Raise ValueError if ticket is not a string, was altered, or
+        was issued for a different keyring. The version check and the
+        deletion are performed atomically with respect to ordinary reads,
+        writes, and deletes, and the deletion is flushed to stable
+        storage before returning.
+        """
+        if not self.revocation_tickets:
+            raise ValueError(
+                'revocation tickets are disabled; pass revocation_tickets=True '
+                'to the keyring constructor to enable them'
+            )
+        if not isinstance(ticket, str):
+            raise ValueError('revocation ticket must be a string')
+        service, username, version = self._parse_ticket(ticket)
+        with self._file_lock(exclusive=True):
+            config = self._load_config()
+            blob = self._config_blob(config, service, username)
+            if blob is None:
+                return False
+            if self._version_of(blob) != version:
+                return False
+            config.remove_option(escape_for_ini(service), escape_for_ini(username))
+            self._write_config_durable(config)
+        return True
 
     def _migrate(self, keyring_password=None):
         """
