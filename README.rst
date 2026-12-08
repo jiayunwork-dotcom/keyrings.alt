@@ -33,6 +33,59 @@ For example, the PlaintextKeyring stores passwords in plain text on the file
 system, defeating the intended purpose of this library to encourage best
 practices for security.
 
+Revocation tickets
+==================
+
+``keyrings.alt.file.EncryptedKeyring`` supports an opt-in revocation ticket
+workflow for the case where one process (for example an ops verification job)
+decides that a stored password must be removed, while another process performs
+the removal some time later. Construct the keyring with
+``revocation_tickets=True`` in every process that takes part, and point all of
+them at the same absolute ``file_path`` (the coordination relies on
+``fcntl.flock`` and targets a local Linux keyring file)::
+
+    from keyrings.alt.file import EncryptedKeyring
+
+    KEYRING = '/home/ops/.local/share/python_keyring/crypted_pass.cfg'
+
+Verification process — check the currently stored password and, if it must be
+revoked, obtain a ticket::
+
+    ring = EncryptedKeyring(revocation_tickets=True)
+    ring.file_path = KEYRING
+
+    def compromised(password):
+        return password in known_leaked_passwords
+
+    ticket = ring.issue_revocation('my-service', 'alice', compromised)
+    if ticket is not None:
+        hand_to_cleanup_process(ticket)  # e.g. a queue or a file
+
+``issue_revocation`` calls ``compromised`` once with the current password. It
+returns ``None`` (and issues no ticket) when the key does not exist or the
+check returns ``False``. Issuing a ticket never changes the stored password,
+and other processes can keep reading, writing, and deleting the key while the
+check runs.
+
+Cleanup process — possibly much later, re-opening the same keyring file::
+
+    ring = EncryptedKeyring(revocation_tickets=True)
+    ring.file_path = KEYRING
+
+    if ring.apply_revocation(ticket):
+        print('password removed')
+    else:
+        print('nothing to do: key already gone, replaced, or ticket used')
+
+``apply_revocation`` deletes the key only if it is still exactly the version
+the ticket was issued for; every successful ``set_password`` (even re-writing
+the same password) counts as a new version and invalidates outstanding
+tickets, so a newer password written in the meantime is never deleted. A
+ticket that is not a string, was altered, or belongs to a different keyring
+raises ``ValueError``. Tickets are bound to the keyring that issued them and
+carry no plaintext password. With the default ``revocation_tickets=False``
+both methods raise ``ValueError`` and all other operations are unchanged.
+
 For Enterprise
 ==============
 
